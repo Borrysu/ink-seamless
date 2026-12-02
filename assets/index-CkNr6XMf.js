@@ -4238,6 +4238,8 @@ attribute float aGroup;
 varying float vGold;
 varying float vW;
 varying float vDepth;
+varying float vAng;
+varying float vTilt;
 
 const float PIMP = 0.225;
 
@@ -4257,6 +4259,17 @@ vec3 P(float p){
   vec3 a = texelFetch(uPath, ivec2(i,0), 0).xyz;
   vec3 b = texelFetch(uPath, ivec2(min(i+1,511),0), 0).xyz;
   return mix(a, b, fract(f));
+}
+// 旋度雜訊：用「向量勢」的解析旋度，天生無散度，位移起來像不可壓縮的水流
+vec3 curl1(vec3 p, float t){
+  float A = p.y*1.1 + p.z*0.7 + t*0.31;
+  float B = p.z*1.3 + p.x*0.6 + t*0.23 + 1.7;
+  float C = p.x*1.2 + p.y*0.9 + t*0.27 + 3.1;
+  float ca = cos(A), cb = cos(B), cc = cos(C);
+  return vec3(0.9*cc - 1.3*cb, 0.7*ca - 1.2*cc, 0.6*cb - 1.1*ca);
+}
+vec3 curlN(vec3 p, float t){
+  return curl1(p, t) + 0.5*curl1(p*2.1 + 5.0, t*1.3) + 0.25*curl1(p*4.3 + 11.0, t*1.7);
 }
 float gapF(float z, float y){ return 2.4 + 1.0*sin(z*0.55) + 0.8*sin(y*0.5 + z*0.3); }
 vec3 dropC(float pp){
@@ -4278,28 +4291,33 @@ void main(){
   float tw = 0.5 + 0.5*sin(t*1.7 + aSeed2.x*60.0);
 
   if (g < 1.0) {
-    // 0 硯池表面的墨紋（像漂染的花紋）
+    // 0 硯池水面的墨紋（漂染花紋），再用旋度雜訊在水面上捲出細絲
     vec3 O = P(0.07);
-    vec2 oc = O.xz + vec2(-6.0, -10.0);
-    float arm = floor(aSeed.w*6.0);
-    float r = 1.2 + pow(aSeed.x, 1.3)*40.0;
-    float ang = arm*1.0472 + r*0.2 + t*0.035 + sin(r*1.3 + t*0.3)*0.12;
-    float off = (aSeed.y-0.5)*(0.35 + r*0.05);
+    vec2 oc = O.xz + vec2(-5.0, -9.0);
+    float arm = floor(aSeed.w*7.0);
+    float r = 1.0 + pow(aSeed.x, 1.2)*38.0;
+    float ang = arm*0.8976 + r*0.21 + t*0.03 + sin(r*1.3 + t*0.3)*0.1;
+    float off = (aSeed.y-0.5)*(0.25 + r*0.03);
     pos = vec3(oc.x + cos(ang)*(r+off), 0.01, oc.y + sin(ang)*(r+off));
-    size = 0.5 + 0.4*aSeed2.x;
-    wgt = 1.0 - smoothstep(0.2, 0.26, uP);
+    vec3 cv = curlN(vec3(pos.x, 0.0, pos.z)*0.3, t*0.15);
+    pos.xz += cv.xz*(0.6 + r*0.05);
+    size = 0.34 + 0.25*aSeed2.x;
+    wgt = 0.7*(1.0 - smoothstep(0.2, 0.26, uP));
   } else if (g < 2.0) {
-    // 1 墨滴與尾跡
+    // 1 墨滴與擴散：墨滴落水後，粒子依「強度」被旋度流拉開，強的拉成細絲，弱的留在本體
     float trail = smoothstep(PIMP, PIMP+0.015, uP);
     float lam = aSeed.w*aSeed.w*0.05*trail;
     vec3 D = dropC(uP - lam);
     vec3 d = sph(aSeed);
-    float r = sqrt(aSeed2.w)*0.9*(1.0 - 0.85*lam/0.05);
+    float r = sqrt(aSeed2.w)*0.9*(1.0 - 0.8*lam/0.05);
     vec3 base = d*r;
     if (uP < PIMP) { base.y *= 1.5; base.xz *= 0.85; }
-    pos = D + base + flow(D*0.5 + d, t*0.8)*0.18*(0.3+lam*14.0);
-    size = 1.0;
-    wgt = smoothstep(0.18, 0.2, uP) * (1.0 - smoothstep(0.345, 0.37, uP));
+    float dev = smoothstep(PIMP, PIMP+0.12, uP);
+    float s = pow(aSeed.z, 2.2);
+    vec3 pp = D + base;
+    pos = pp + curlN(pp*0.45 + vec3(0.0,0.0,aSeed2.y), t*0.22)*(dev*s*6.5 + lam*45.0*s + 0.12);
+    size = 0.38 + 0.2*(1.0-s);
+    wgt = smoothstep(0.18, 0.2, uP) * (1.0 - smoothstep(0.345, 0.37, uP)) * mix(1.0, 0.55, s);
   } else if (g < 3.0) {
     // 2 漣漪
     float rr = (1.0 + smoothstep(PIMP, 0.31, uP)*34.0) * (0.35 + 0.65*fract(floor(aSeed2.x*4.0)*0.25 + 0.1));
@@ -4308,46 +4326,49 @@ void main(){
     size = 0.5;
     wgt = smoothstep(PIMP, PIMP+0.01, uP) * (1.0 - smoothstep(0.24, 0.31, uP));
   } else if (g < 4.0) {
-    // 3 水中絲帶
-    float ps = mix(0.322, 0.52, aSeed.x);
-    vec3 Q = P(ps);
+    // 3 水中長絲帶：沿路徑拉長，兩端收尖，越往尾端被旋度流捲得越厲害
     float k = floor(aSeed.w*6.0); float kh = h(k+1.3);
-    float ang = k*1.047 + ps*70.0*(0.6+0.4*kh) + t*0.15*(kh-0.5);
-    float rad = 2.4 + 2.2*kh + 1.6*sin(ps*45.0 + k*2.0);
-    vec2 c = vec2(cos(ang), sin(ang))*rad*vec2(1.0, 0.75);
+    float s = aSeed.x;
+    float ps = mix(0.322, 0.52, s);
+    vec3 Q = P(ps);
+    float ang = k*1.047 + ps*55.0*(0.6+0.4*kh) + t*0.12*(kh-0.5);
+    float rad = 3.6 + 3.0*kh + 1.5*sin(ps*40.0 + k*2.0);
+    vec3 center = Q + vec3(cos(ang)*rad, sin(ang)*rad*0.75, 0.0);
+    float twa = ang + 1.5708 + sin(ps*30.0 + k)*1.0;
+    vec2 dir = vec2(cos(twa), sin(twa));
     float w = (aSeed.y-0.5)*2.0;
-    float W = (0.6 + 0.9*h(k+9.0))*smoothstep(0.322, 0.35, ps)*(1.0 - smoothstep(0.5, 0.525, ps));
-    float tw2 = ang*0.5 + ps*20.0;
-    vec2 dir = vec2(cos(tw2), sin(tw2));
-    pos = Q + vec3(c + dir*w*W*1.8, (aSeed.z-0.5)*0.6);
-    pos += flow(pos*0.2, t*0.5)*0.35;
-    size = 0.8;
-    wgt = smoothstep(0.0, 0.2, W);
+    float W = (0.28 + 0.35*h(k+9.0))*pow(max(sin(3.14159*s), 0.0), 0.7);
+    pos = center + vec3(dir*w*W, (aSeed.z-0.5)*0.15);
+    float tailK = smoothstep(0.25, 1.0, s);
+    pos += curlN(pos*0.3, t*0.22)*(0.04 + 0.22*tailK + 3.0*tailK*pow(aSeed2.w, 4.0));
+    size = 0.6 + 0.25*aSeed2.y;
+    wgt = smoothstep(0.0, 0.12, W) * 0.5;
   } else if (g < 5.0) {
-    // 4 裂縫兩側的墨牆
+    // 4 裂縫兩側的墨牆（像垂掛的墨幕，邊緣被旋度流吹得飄動）
     float ps = mix(0.49, 0.69, aSeed.x);
     vec3 Q = P(ps);
     float side = aSeed2.x > 0.5 ? 1.0 : -1.0;
-    float y = (aSeed.z-0.5)*24.0;
-    float r = pow(aSeed2.y, 2.4)*9.0;
+    float y = (aSeed.z-0.5)*17.0;
+    float r = pow(aSeed2.y, 3.0)*6.0;
     float zz = Q.z + (aSeed.y-0.5)*0.8;
     float gp = gapF(zz, y);
     pos = vec3(Q.x + side*(gp + r), Q.y + y, zz);
-    pos += flow(pos*0.25, t*0.4)*0.25;
-    size = 1.5;
-    wgt = smoothstep(0.49, 0.515, ps)*(1.0 - smoothstep(0.665, 0.69, ps));
+    pos += curlN(pos*0.22, t*0.18)*(0.18 + 0.35*r);
+    size = 1.05;
+    wgt = smoothstep(0.49, 0.515, ps)*(1.0 - smoothstep(0.665, 0.69, ps)) * 1.5;
   } else if (g < 6.0) {
-    // 5 墨雲星河（傾斜的旋臂盤）
+    // 5 墨雲星河：幾層薄紗狀的旋臂盤，用旋度雜訊折出皺褶與細絲
     vec3 N = P(0.75);
     float r = pow(aSeed.w, 0.7)*46.0;
     float a = aSeed.x*6.2831853 + r*0.1 + t*0.05/(1.0 + r*0.05);
-    vec3 q = vec3(cos(a)*r, (aSeed.y-0.5)*(4.0 + r*0.35), sin(a)*r);
+    float sheet = floor(aSeed2.z*5.0) - 2.0;
+    vec3 q = vec3(cos(a)*r, sheet*(1.6 + r*0.12) + (aSeed.y-0.5)*0.8, sin(a)*r);
     float ct = cos(0.6), st = sin(0.6);
     q = vec3(q.x*ct - q.y*st, q.x*st + q.y*ct, q.z);
-    pos = N + q + flow(q*0.12, t*0.35)*1.8;
-    size = 2.0 + 0.8*aSeed2.y;
-    float m = flow(q*0.1 + vec3(0.0, t*0.04, 0.0), t*0.2).x + 0.6*flow(q*0.27, t*0.3).y;
-    wgt = 1.1*smoothstep(0.0, 1.2, m) * smoothstep(0.62, 0.7, uP) * (1.0 - smoothstep(0.82, 0.86, uP));
+    pos = N + q + curlN(q*0.13, t*0.16)*(3.0 + 0.1*r);
+    size = 1.5 + 0.7*aSeed2.y;
+    float m = curl1(q*0.1 + vec3(0.0, t*0.04, 0.0), t*0.2).x + 0.6*curl1(q*0.27, t*0.3).y;
+    wgt = 0.8*smoothstep(-0.6, 0.8, m) * smoothstep(0.62, 0.7, uP) * (1.0 - smoothstep(0.84, 0.88, uP));
   } else if (g < 7.0) {
     // 6 寫字用的墨（目標點來自字形取樣）
     vec3 Cg = uGlyphC;
@@ -4370,12 +4391,12 @@ void main(){
     float rad = 2.0 + 6.5*pow(aSeed.y, 1.4);
     float al = (aSeed.z-0.5)*7.0;
     pos = G + N*cos(a)*rad + B*sin(a)*rad*0.8 + T*al;
-    pos += flow(pos*0.4, t*0.9)*0.9;
-    size = (1.3 + aSeed2.x) * ((gi==2 || gi==3) ? 0.22 : 1.0);
+    pos += curlN(pos*0.3, t*0.3)*(0.8 + 1.4*aSeed2.y);
+    size = (1.0 + aSeed2.x*0.7) * ((gi==2 || gi==3) ? 0.22 : 1.0);
     float pk = (float(gi)+1.0)/6.0;
     wgt = 1.0 - smoothstep(0.02, 0.07, abs(uP - pk));
     gold = (gi==2 || gi==3) ? 1.0 : 0.0;
-    if (gold > 0.5) wgt *= 0.3;
+    if (gold > 0.5) wgt *= 0.3; else wgt *= 0.75;
   } else if (g < 9.0) {
     // 8 硯池水面的金粉
     gold = 1.0;
@@ -4383,8 +4404,8 @@ void main(){
     pos = vec3(O.x + (aSeed.x-0.5)*50.0, 0.03, O.z + (aSeed.y-0.5)*70.0 - 15.0);
     pos.x += sin(t*0.05 + aSeed.z*20.0)*0.8; pos.z += cos(t*0.04 + aSeed.w*20.0)*0.8;
     pos.y += 0.02*sin(t*0.6 + aSeed.z*40.0);
-    size = 0.06 + 0.05*aSeed2.y;
-    wgt = (1.0 - smoothstep(0.2, 0.26, uP)) * (0.4 + 0.6*tw);
+    size = 0.1 + 0.07*aSeed2.y;
+    wgt = (1.0 - smoothstep(0.2, 0.26, uP)) * (0.5 + 0.5*tw);
   } else if (g < 10.0) {
     // 9 沿路徑懸浮的金粉
     gold = 1.0;
@@ -4392,8 +4413,8 @@ void main(){
     vec3 Q = P(ps);
     vec3 off = sph(aSeed2)*pow(aSeed.w, 0.7)*9.0;
     pos = Q + off + flow(Q*0.2 + off*0.15, t*0.3)*0.8;
-    size = 0.07 + 0.06*aSeed2.x;
-    wgt = (0.35 + 0.65*tw) * step(pos.y, -0.4);
+    size = 0.1 + 0.09*aSeed2.x;
+    wgt = (0.5 + 0.5*tw) * step(pos.y, -0.4);
   } else if (g < 11.0) {
     // 10 金漆填縫的細紋
     gold = 1.0;
@@ -4413,7 +4434,7 @@ void main(){
     float zz = Q.z + yz.y*1.4;
     pos = vec3(Q.x + side*(gapF(zz, y) + 0.12), Q.y + y, zz);
     float grow = smoothstep(0.5, 0.62, uP);
-    size = 0.17;
+    size = 0.15;
     wgt = step(v, grow*1.05) * (1.0 - smoothstep(0.66, 0.69, uP)) * smoothstep(0.49, 0.5, uP);
   } else if (g < 12.0) {
     // 11 星點般的金粉
@@ -4424,8 +4445,8 @@ void main(){
     float a = t*0.01;
     d = vec3(d.x*cos(a) - d.z*sin(a), d.y, d.x*sin(a) + d.z*cos(a));
     pos = N + d*R*vec3(1.0, 0.6, 1.0);
-    size = 0.2 + 0.2*aSeed2.x;
-    wgt = (0.3 + 0.7*tw) * smoothstep(0.62, 0.7, uP) * (1.0 - smoothstep(0.84, 0.88, uP));
+    size = 0.3 + 0.3*aSeed2.x;
+    wgt = (0.45 + 0.55*tw) * smoothstep(0.62, 0.7, uP) * (1.0 - smoothstep(0.84, 0.88, uP));
   } else {
     // 12 寫字時的金光與筆尖
     gold = 1.0;
@@ -4454,8 +4475,10 @@ void main(){
   float psc = min(ps, uMaxPt);
   gl_PointSize = wgt > 0.001 ? psc : 0.0;
   vGold = gold;
+  vAng = aSeed.w*6.2831853 + t*0.4*(aSeed2.y-0.5);
+  vTilt = 0.5 + 0.5*sin(t*(1.0 + aSeed.z*2.0) + aSeed2.y*40.0);
   float far = 1.0 - smoothstep(60.0, 115.0, -mv.z);
-  float nearF = gold > 0.5 ? smoothstep(0.8, 3.5, -mv.z) : 1.0;
+  float nearF = gold > 0.5 ? smoothstep(0.8, 3.5, -mv.z) : smoothstep(0.5, 2.6, -mv.z);
   vW = wgt * mix(1.0, 0.55, smoothstep(uMaxPt*0.6, uMaxPt*1.6, ps)) * far * nearF;
   vDepth = clamp(-mv.z/110.0, 0.0, 1.0);
 }`,e1=`
@@ -4463,14 +4486,26 @@ precision highp float;
 varying float vGold;
 varying float vW;
 varying float vDepth;
+varying float vAng;
+varying float vTilt;
 uniform float uWeight;
 void main(){
   vec2 c = gl_PointCoord*2.0-1.0;
   float r2 = dot(c,c);
   if (r2 > 1.0) discard;
-  float w = 1.0 - r2; w *= w;
-  w *= vW * uWeight * mix(1.0, 2.2, vGold);
-  gl_FragColor = vec4(w*(1.0-vGold), w*vGold, w*vDepth, 1.0);
+  if (vGold > 0.5) {
+    // 金箔碎片：旋轉的細長不規則小片，邊緣偏硬
+    float ca = cos(vAng), sa = sin(vAng);
+    vec2 q = vec2(ca*c.x + sa*c.y, -sa*c.x + ca*c.y);
+    q.x += q.y*0.45;
+    float shape = 1.0 - smoothstep(0.62, 0.8, max(abs(q.x), abs(q.y)*1.9));
+    float w = shape * vW * uWeight * 4.2;
+    gl_FragColor = vec4(0.0, w, 0.0, w*vTilt);
+  } else {
+    // 墨：柔和的高斯狀核，靠大量重疊累積成體積密度
+    float w = exp(-r2*3.2) * vW * uWeight;
+    gl_FragColor = vec4(w, 0.0, w*vDepth, 0.0);
+  }
 }`,t1=`
 varying vec2 vUv;
 void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`,n1=`
@@ -4489,7 +4524,6 @@ float vnoise(vec2 p){
 }
 float fbm(vec2 p){ float s=0.0,a=0.5; for(int i=0;i<4;i++){ s+=a*vnoise(p); p=p*2.03+7.1; a*=0.5; } return s; }
 
-const float TH = 0.5;
 const vec3 LD = vec3(-0.35,0.5,-0.8);
 
 float surfH(vec2 p){
@@ -4498,12 +4532,13 @@ float surfH(vec2 p){
   hh += sin((r - uRippleR)*1.8)*exp(-abs(r - uRippleR)*0.35)*uRippleA*0.35;
   return hh;
 }
+// 水的底色偏亮：乳白到淡青靛，墨才會以「吸收光」的方式顯色
 vec3 skyCol(vec3 rd){
   float hq = clamp(rd.y,0.0,1.0);
-  vec3 c = mix(vec3(0.06,0.11,0.26), vec3(0.01,0.02,0.07), pow(hq,0.5));
+  vec3 c = mix(vec3(0.90,0.94,0.94), vec3(0.50,0.66,0.78), pow(hq,0.45));
   vec3 L = normalize(LD);
   float gg = max(dot(rd,L),0.0);
-  c += vec3(0.95,0.78,0.40)*(pow(gg,400.0)*1.8 + pow(gg,18.0)*0.2);
+  c += vec3(1.0,0.93,0.78)*(pow(gg,1200.0)*0.7 + pow(gg,14.0)*0.1);
   return c;
 }
 vec3 above(vec3 ro, vec3 rd){
@@ -4514,19 +4549,20 @@ vec3 above(vec3 ro, vec3 rd){
   float h0 = surfH(hp), hx = surfH(hp+vec2(e,0.0)), hz = surfH(hp+vec2(0.0,e));
   vec3 n = normalize(vec3(-(hx-h0)/e*2.0, 1.0, -(hz-h0)/e*2.0));
   vec3 rf = reflect(rd, n); rf.y = abs(rf.y);
-  float fres = 0.05 + 0.95*pow(1.0 - max(dot(-rd,n),0.0), 5.0);
-  vec3 deepInk = vec3(0.012,0.024,0.07);
-  vec3 col = mix(deepInk, skyCol(rf), fres);
-  float fog = 1.0 - exp(-tH*0.012);
-  return mix(col, vec3(0.035,0.07,0.17), fog*0.65);
+  float fres = 0.04 + 0.96*pow(1.0 - max(dot(-rd,n),0.0), 5.0);
+  vec3 waterC = vec3(0.50,0.70,0.76);
+  vec3 col = mix(waterC, skyCol(rf), fres);
+  float fog = 1.0 - exp(-tH*0.01);
+  return mix(col, vec3(0.80,0.88,0.89), fog*0.6);
 }
 vec3 under(vec3 ro, vec3 rd){
-  float dk = exp(ro.y*0.035);
-  vec3 base = mix(vec3(0.006,0.018,0.06), vec3(0.03,0.10,0.28), 0.5+0.5*rd.y)*(0.35+0.65*dk);
+  float dk = exp(ro.y*0.02);
+  vec3 shallow = vec3(0.70,0.86,0.90), deepc = vec3(0.16,0.36,0.52);
   float up = clamp(rd.y, 0.0, 1.0);
+  vec3 base = mix(deepc, shallow, clamp(dk*(0.55 + 0.45*(0.5+0.5*rd.y)), 0.0, 1.0));
   float ang = atan(rd.x, rd.z);
   float sh = pow(vnoise(vec2(ang*6.0 + uT*0.05, rd.y*3.0 + vnoise(vec2(ang*2.0, uT*0.1))*2.0)), 3.0);
-  base += vec3(0.10,0.35,0.70)*(sh*0.75*smoothstep(0.1,0.8,up) + pow(up,4.0)*0.5)*dk;
+  base += vec3(0.30,0.42,0.42)*(sh*0.6*smoothstep(0.1,0.8,up) + pow(up,4.0)*0.35)*dk;
   return base;
 }
 vec3 world(vec3 ro, vec3 rd){
@@ -4534,9 +4570,10 @@ vec3 world(vec3 ro, vec3 rd){
   if (ro.y > 0.3) col = above(ro, rd);
   else if (ro.y < -0.3) col = under(ro, rd);
   else col = mix(under(ro, rd), above(ro, rd), smoothstep(-0.3, 0.3, ro.y));
-  col += mix(vec3(0.04,0.09,0.24), vec3(0.10,0.22,0.52), 0.5+0.5*rd.y)*uNeb;
-  col *= 1.0 + uGlow*0.5;
-  col += vec3(0.95,0.72,0.30)*pow(max(dot(rd,uCamF),0.0), 6.0)*uGlow;
+  col += vec3(0.10,0.14,0.14)*uNeb;
+  // 金漆場景：裂縫另一頭透出暖金色的光，墨牆才顯得深
+  col = mix(col, col*vec3(1.1,1.0,0.8) + vec3(0.05,0.03,0.0), uGlow*0.5);
+  col += vec3(1.0,0.84,0.50)*pow(max(dot(rd,uCamF),0.0), 5.0)*uGlow*0.5;
   return col;
 }
 
@@ -4547,83 +4584,54 @@ void main(){
   vec3 rd = normalize(uCamF + uCamR*ndc.x*uAspect*uTanH + uCamU*ndc.y*uTanH);
 
   vec4 f = texture2D(tField, uv);
-  float d = f.r;
-  vec2 tx = uTexel*4.0;
+  vec2 tx = uTexel*3.0;
   float dl = texture2D(tField, uv-vec2(tx.x,0.0)).r, dr = texture2D(tField, uv+vec2(tx.x,0.0)).r;
   float dd = texture2D(tField, uv-vec2(0.0,tx.y)).r, du = texture2D(tField, uv+vec2(0.0,tx.y)).r;
   vec2 g = vec2(dr-dl, du-dd);
 
-  // 背景（世界）＋ 紙
   vec3 bg = world(uCamPos, rd);
   vec3 paper = vec3(0.925,0.905,0.865);
   float grain = fbm(uv*asp*220.0)*0.05 + fbm(uv*asp*18.0)*0.035;
   paper *= 1.0 - grain;
-  vec3 base = mix(bg, paper, uPaper);
+  vec3 col = mix(bg, paper, uPaper);
 
-  float core = smoothstep(TH-0.045, TH+0.045, d);
-  float wash = smoothstep(0.05, TH, d);
-  vec3 n = normalize(vec3(-g*0.8/(d+0.35), 0.6));
-  vec3 Lh = normalize(vec3(-0.45,0.65,0.6));
-  vec3 H = normalize(Lh+vec3(0.0,0.0,1.0));
-  float spec = pow(max(dot(n,H),0.0), 36.0);
-  float fres = pow(1.0-clamp(n.z,0.0,1.0), 1.5);
-  float thick = smoothstep(TH, TH+1.1, d);
+  // ---- 墨：半透明體積，Beer-Lambert 吸收，不做硬邊也不做高光 ----
+  float dens = f.r;
+  // 邊緣細絲：脊狀雜訊，沿密度梯度被扭動，只在稀薄處起作用，核心保持實心
+  vec2 wp = uv*asp*7.0 + g*10.0 + vec2(uT*0.02, -uT*0.015);
+  float fil = mix(1.0, 0.35 + 1.4*fbm(wp), 0.55);
+  dens *= mix(fil, 1.0, smoothstep(0.3, 1.2, dens));
+  float dep = clamp(f.b/max(f.r,0.001), 0.0, 1.0);
+  dens *= 1.0 - 0.45*dep;
+  const float KABS = 2.4;
+  vec3 pigment = vec3(0.075,0.15,0.36);           // 單位厚度的透光率：紅綠被吸得多，留下靛藍
+  vec3 T = pow(pigment, vec3(dens*KABS));
+  // 淡的地方帶一點散射的青藍（像水中的墨煙），濃的地方近黑
+  vec3 scat = vec3(0.10,0.22,0.46)*(1.0 - exp(-dens*1.2))*exp(-dens*1.6)*0.45;
+  col = col*T + scat*mix(vec3(1.0), vec3(0.8), uPaper);
 
-  vec3 col = base;
-  // 薄墨暈
-  vec3 veil = mix(vec3(0.03,0.07,0.2), base*vec3(0.55,0.62,0.85), uPaper);
-  col = mix(col, veil, wash*(1.0-core)*0.45);
-
-  if (core > 0.002) {
-    // 折射的假象：用密度梯度擾動視線，再取一次背景
-    vec3 rdr = normalize(rd + (uCamR*g.x + uCamU*g.y)*(1.3*uTanH*3.0));
-    vec3 bgR = mix(world(uCamPos, rdr), paper, uPaper);
-    vec3 deepI = vec3(0.039,0.071,0.188);
-    vec3 midI = vec3(0.110,0.184,0.42);
-    float lit = clamp(dot(n, normalize(vec3(-0.4,0.6,0.7)))*0.5+0.5, 0.0, 1.0);
-    vec3 inkc = mix(deepI, midI, lit*lit*(0.3+0.7*thick));
-    vec3 cyan = vec3(0.30,0.72,0.95);
-    inkc += cyan*(spec*0.9 + fres*0.28*(0.4+0.6*thick));
-    float dep = clamp(f.b/max(d,0.001), 0.0, 1.0);
-    inkc = mix(inkc, base, dep*0.55);
-    vec3 thin = bgR*vec3(0.45,0.7,1.1)*0.55 + deepI*0.6;
-    vec3 body = mix(thin, inkc, smoothstep(TH, TH+0.8, d));
-    float alpha = core*(0.82 + 0.18*thick);
-    col = mix(col, body, alpha);
-  }
-
-  // 金漆
+  // ---- 金漆：只有金箔碎片與裂縫亮線，沒有光暈 ----
   float dg = f.g;
-  if (dg > 0.01) {
-    vec2 gtx = uTexel*1.5;
-    vec2 gg = vec2(texture2D(tField, uv+vec2(gtx.x,0.0)).g - texture2D(tField, uv-vec2(gtx.x,0.0)).g,
-                   texture2D(tField, uv+vec2(0.0,gtx.y)).g - texture2D(tField, uv-vec2(0.0,gtx.y)).g);
-    vec3 n2 = normalize(vec3(-gg*2.0/(dg+0.2), 0.7));
-    float gcore = smoothstep(0.2, 0.3, dg);
-    float l2 = clamp(dot(n2, normalize(vec3(-0.4,0.6,0.7)))*0.5+0.5, 0.0, 1.0);
+  if (dg > 0.02) {
+    float gcore = smoothstep(0.30, 0.42, dg);
+    float tilt = clamp(f.a/max(dg,0.001), 0.0, 1.0);
     vec3 goldA = vec3(0.788,0.635,0.294), goldB = vec3(0.941,0.835,0.541);
-    vec3 gc = mix(goldA*0.75, goldB, l2);
-    gc += vec3(1.0,0.95,0.8)*pow(max(dot(n2, normalize(vec3(-0.2,0.5,0.8))), 0.0), 18.0)*0.6;
-    float sp = step(0.985, hash(floor(uv*vec2(uAspect,1.0)*340.0) + floor(uT*5.0)))*gcore;
-    gc += vec3(1.0,0.97,0.85)*sp;
-    float halo = smoothstep(0.02, 0.6, dg);
-    col += goldA*halo*0.18*(1.0-uPaper*0.6);
+    vec3 gc = mix(goldA*0.66, goldB, tilt);
+    gc += vec3(1.0,0.96,0.82)*smoothstep(0.82,1.0,tilt)*0.55;
+    col = mix(col, col*0.55, smoothstep(0.12,0.3,dg)*(1.0-gcore)*0.8);
     col = mix(col, gc, gcore);
   }
 
-  // 轉場：墨液全幕，邊緣一道金線（金繕）
+  // ---- 轉場：墨液全幕，邊緣羽化、帶絲 ----
   vec2 vq = (uv-0.5)*asp;
   float nz = fbm(vq*2.4 + vec2(uT*0.12, -uT*0.08));
-  float v = uWipe*2.1 - length(vq)*0.7 - nz*0.75;
-  float mask = smoothstep(0.0, 0.05, v);
-  float wedge = mask*(1.0-smoothstep(0.05,0.3,v));
-  float seam = smoothstep(0.0,0.012,v)*(1.0-smoothstep(0.012,0.04,v));
-  vec3 wink = mix(vec3(0.012,0.02,0.055), vec3(0.06,0.12,0.28), wedge*0.6);
-  wink += vec3(0.5,0.65,0.9)*pow(max(dot(normalize(vec3(-vec2(dFdx(v),dFdy(v))*30.0,1.0)),H),0.0),40.0)*wedge*0.7;
-  col = mix(col, wink, mask);
-  col += vec3(0.94,0.78,0.38)*seam*uWipe*0.9;
+  float nz2 = fbm(vq*7.0 + vec2(-uT*0.1, uT*0.07));
+  float v = uWipe*2.1 - length(vq)*0.7 - nz*0.75 - nz2*0.18;
+  float mask = smoothstep(0.0, 0.22, v);
+  vec3 wcol = vec3(0.035,0.06,0.14);
+  col = mix(col, col*pow(pigment, vec3(2.0)) + wcol*0.5, mask);
 
-  col *= 1.0 - 0.22*smoothstep(0.35,1.1,length(vq));
-  col += (hash(uv*vec2(uAspect,1.0)*900.0 + uT) - 0.5)*0.012;
+  col *= 1.0 - 0.18*smoothstep(0.35,1.1,length(vq));
+  col += (hash(uv*vec2(uAspect,1.0)*900.0 + uT) - 0.5)*0.01;
   gl_FragColor = vec4(col, 1.0);
-}`}));function i1(){let e=0;return{strokes:o1.map(t=>{let n=[],r=0;for(let e=0;e<t.length-1;e++){let[i,a]=t[e],[o,s]=t[e+1],c=Math.hypot(o-i,s-a);n.push({x0:i,y0:a,x1:o,y1:s,l:c,start:r}),r+=c}let i={pts:t,segs:n,len:r,start:e};return e+=r,i}),total:e}}function a1(){let{strokes:e,total:t}=i1(),n=1e9,r=1e9,i=-1e9,a=-1e9;o1.forEach(e=>e.forEach(([e,t])=>{n=Math.min(n,e),i=Math.max(i,e),r=Math.min(r,t),a=Math.max(a,t)}));let o=(e,t)=>[(e-n)/(i-n),(t-r)/(a-r)],s=document.createElement(`canvas`);s.width=s.height=200;let c=s.getContext(`2d`,{willReadFrequently:!0}),l=e=>(c.clearRect(0,0,200,200),c.fillStyle=`#000`,c.textAlign=`center`,c.textBaseline=`middle`,c.font=`900 170px "Noto Serif TC","Source Han Serif TC","Songti TC","PMingLiU","Noto Serif CJK TC",serif`,c.fillText(e,100,106),c.getImageData(0,0,200,200)),u=e=>{let t=0;for(let n=3;n<e.data.length;n+=4)t+=e.data[n];return t},d=l(`墨`),f=l(`􏿽`),p=u(d)>2e4&&Math.abs(u(d)-u(f))>5e3,m=d;p||(c.clearRect(0,0,200,200),c.strokeStyle=`#000`,c.lineCap=`round`,c.lineJoin=`round`,c.lineWidth=14,o1.forEach(e=>{c.beginPath(),e.forEach(([e,t],n)=>{let r=20+e*1.6,i=20+t*1.6;n?c.lineTo(r,i):c.moveTo(r,i)}),c.stroke()}),m=c.getImageData(0,0,200,200));let h=[],g=200,_=200,v=0,y=0;for(let e=0;e<200;e+=1)for(let t=0;t<200;t+=1)m.data[(e*200+t)*4+3]>110&&(h.push([t,e]),g=Math.min(g,t),v=Math.max(v,t),_=Math.min(_,e),y=Math.max(y,e));let b=Math.max(v-g,y-_)||1,x=h.map(([o,s])=>{let c=(o-g)/(v-g||1),l=(s-_)/(y-_||1),u=n+c*(i-n),d=r+l*(a-r),f=1e9,p=0;for(let n of e)for(let e of n.segs){let r=e.x1-e.x0,i=e.y1-e.y0,a=((u-e.x0)*r+(d-e.y0)*i)/(e.l*e.l);a=Math.max(0,Math.min(1,a));let o=Math.hypot(u-(e.x0+r*a),d-(e.y0+i*a));o<f&&(f=o,p=(n.start+e.start+a*e.l)/t)}let m=(v-g)/b,h=(y-_)/b;return[.5+(c-.5)*m,.5+(l-.5)*h,p]});function S(n){let r=Math.max(0,Math.min(1,n))*t;for(let t of e)if(r<=t.start+t.len+1e-6){let e=r-t.start;for(let n of t.segs)if(e<=n.start+n.l+1e-6){let t=(e-n.start)/n.l,[r,i]=o(n.x0+(n.x1-n.x0)*t,n.y0+(n.y1-n.y0)*t),a=(v-g)/b,s=(y-_)/b;return[.5+(r-.5)*a,.5+(i-.5)*s]}}return[.5,.5]}return{targets:x,tipAt:S,useFont:p}}var o1,s1=e((()=>{o1=[[[30,6],[30,46]],[[30,6],[72,6],[72,46]],[[30,20],[72,20]],[[30,33],[72,33]],[[51,6],[51,56]],[[24,46],[78,46]],[[18,58],[12,72]],[[38,60],[36,74]],[[58,60],[62,74]],[[80,58],[88,72]],[[36,76],[66,76]],[[51,76],[51,94]],[[22,94],[80,94]]]}));t((()=>{qc(),am(),P_(),Q_(),r1(),s1(),im.registerPlugin(w_);var e=new URLSearchParams(location.search),t=matchMedia(`(prefers-reduced-motion: reduce)`).matches,n=matchMedia(`(pointer: coarse)`).matches||Math.min(innerWidth,innerHeight)<700,r=document.getElementById(`gl`),i=document.getElementById(`loader`),a=document.getElementById(`lpct`),o=e=>{a.textContent=String(Math.round(e))},s=Kt.smoothstep;[`gesturestart`,`gesturechange`,`gestureend`].forEach(e=>document.addEventListener(e,e=>e.preventDefault())),document.addEventListener(`touchmove`,e=>{e.touches&&e.touches.length>1&&e.preventDefault()},{passive:!1});function c(){document.getElementById(`nogl`).hidden=!1,i.remove()}var l;try{l=new Kc({canvas:r,antialias:!1,alpha:!1,powerPreference:`high-performance`})}catch(e){throw c(),e}if(!l.capabilities.isWebGL2)throw c(),Error(`no webgl2`);o(10);var u=n?26e3:8e4,d=n?1.5:1.75,f=n?.5:.6,p=l.getContext(),m=p.getParameter(p.ALIASED_POINT_SIZE_RANGE),h=Math.max(16,Math.min(m[1],n?160:260)),g=new Ri([[0,14],[-1.2,0],[.5,-24],[0,-45],[0,-62],[3.5,-78],[-3.5,-92],[0,-104],[0,-130],[0,-150],[4,-165],[-2,-182],[0,-198],[0,-215],[0,-235]].map(([e,t])=>new X(e,0,t)),!1,`centripetal`),_=.95;function v(e){let t=.6+.05*Math.sin(e*30);return t+=-4.6*s(e,.225,.27)-21.4*s(e,.27,.335),t+=2.2*Math.sin(e*55)*s(e,.34,.37)*(1-s(e,.5,.52)),t+=1.2*Math.sin(e*40)*s(e,.67,.7)*(1-s(e,.82,.84)),t}var y=512,b=new Float32Array(y*4),x=[];for(let e=0;e<y;e++){let t=e/511,n=g.getPointAt(Math.min(1,t*_)),r=new X(n.x,v(t),n.z);x.push(r),b.set([r.x,r.y,r.z,1],e*4)}var S=new mi(b,y,1,Ne,J);S.minFilter=S.magFilter=W,S.needsUpdate=!0;function C(e,t=new X){let n=Kt.clamp(e,0,1)*511,r=Math.floor(n),i=x[r],a=x[Math.min(511,r+1)];return t.lerpVectors(i,a,n-r)}var w=[1,2,3,4,5].map(e=>C(e/6)),T=[1,2,3,4,5].map(e=>C(e/6+.004).sub(C(e/6-.004)).normalize()),E=g.getPointAt(1),D=new X(E.x,v(1)+2.3,E.z),O=C(.25).clone();O.y=0;var k=a1();o(25);var A=new Ur,j=new Float32Array(u*4),M=new Float32Array(u*4),N=new Float32Array(u*4),P=new Float32Array(u),ee=[.08,.07,.03,.13,.14,.13,.1,.06,.04,.06,.05,.06,.05],te=[];{let e=0;ee.forEach(t=>{e+=t,te.push(e)})}for(let e=0;e<u;e++){for(let t=0;t<4;t++)j[e*4+t]=Math.random(),M[e*4+t]=Math.random();let t=Math.random(),n=0;for(;n<12&&t>te[n];)n++;if(P[e]=n,n===6||n===12){let t=k.targets[Math.random()*k.targets.length|0];N.set([t[0],t[1],t[2],1],e*4)}}A.setAttribute(`position`,new Or(new Float32Array(u*3),3)),A.setAttribute(`aSeed`,new Or(j,4)),A.setAttribute(`aSeed2`,new Or(M,4)),A.setAttribute(`aTgt`,new Or(N,4)),A.setAttribute(`aGroup`,new Or(P,1)),o(40);var F=new ga(58,1,.1,400),I={uT:{value:0},uP:{value:0},uPx:{value:800},uMaxPt:{value:h},uSizeK:{value:n?2:1.5},uGoldK:{value:n?1.5:1},uWrite:{value:0},uGlyphS:{value:10},uTipOn:{value:0},uTip:{value:new qt(.5,.5)},uGlyphC:{value:D},uImpact:{value:O},uG:{value:w},uGT:{value:T},uPath:{value:S},uWeight:{value:n?.15:.17}},ne=new Ui({vertexShader:$_,fragmentShader:e1,uniforms:I,transparent:!0,depthTest:!1,depthWrite:!1,blending:5,blendEquation:100,blendSrc:201,blendDst:201,blendSrcAlpha:201,blendDstAlpha:201}),re=new Ei(A,ne);re.frustumCulled=!1;var L=new Xn;L.add(re);var ie=l.extensions.has(`EXT_color_buffer_float`)||l.extensions.has(`EXT_color_buffer_half_float`),R=new dn(4,4,{type:ie?Ee:Se,format:Ne,minFilter:ye,magFilter:ye,depthBuffer:!1,generateMipmaps:!1});ie||(I.uWeight.value*=.5);var ae=new Ur;ae.setAttribute(`position`,new Or(new Float32Array([-1,-1,0,3,-1,0,-1,3,0]),3)),ae.setAttribute(`uv`,new Or(new Float32Array([0,0,2,0,0,2]),2));var z=new Ui({vertexShader:t1,fragmentShader:n1,depthTest:!1,depthWrite:!1,uniforms:{tField:{value:R.texture},uTexel:{value:new qt(1,1)},uT:I.uT,uAspect:{value:1},uPaper:{value:0},uGlow:{value:0},uNeb:{value:0},uWipe:{value:0},uTanH:{value:.55},uRippleR:{value:0},uRippleA:{value:0},uImpact:{value:new qt(O.x,O.z)},uCamPos:{value:new X},uCamR:{value:new X(1,0,0)},uCamU:{value:new X(0,1,0)},uCamF:{value:new X(0,0,-1)}}}),B=new pi(ae,z);B.frustumCulled=!1;var V=new Xn;V.add(B);var oe=new _a(-1,1,1,-1,0,1);o(55);var se=100;function H(){let e=innerWidth,t=innerHeight,n=Math.min(devicePixelRatio||1,d);l.setPixelRatio(n),l.setSize(e,t,!1);let r=e/t;F.aspect=r;let i=Math.max(2,Math.round(e*n*f));se=Math.max(2,Math.round(t*n*f)),R.setSize(i,se),z.uniforms.uTexel.value.set(1/i,1/se),z.uniforms.uAspect.value=r,I.uGlyphS.value=8.6*Kt.clamp(r/1.2,.55,1)}addEventListener(`resize`,H),H();var ce=null;t||(ce=new Z_({lerp:.085,smoothWheel:!0,syncTouch:!1}),ce.on(`scroll`,w_.update));var le={p:0};w_.create({trigger:`#scroller`,start:`top top`,end:`bottom bottom`,onUpdate:e=>{le.p=e.progress}}),w_.refresh();var ue=0;document.getElementById(`toTop`)?.addEventListener(`click`,()=>{ce?ce.scrollTo(0,{duration:3.2}):window.scrollTo(0,0)});var de=[...document.querySelectorAll(`.panel`)].map(e=>({el:e,a:+e.dataset.a,b:+e.dataset.b,c:+e.dataset.c,d:+e.dataset.d})),fe=document.getElementById(`meter`);function pe(e){for(let t of de){let n=s(e,t.a,t.b)*(1-s(e,t.c,t.d));t.el.style.opacity=n.toFixed(3),t.el.style.transform=`translateY(${((1-n)*18).toFixed(1)}px)`,t.el.style.visibility=n<.01?`hidden`:`visible`,t.el.style.pointerEvents=n>.6?`auto`:`none`}fe.style.top=`${e*(fe.parentElement.clientHeight-4)}px`}var me=(e,t,n)=>1-s(Math.abs(e-t)/n,.3,1);new X,new X;var he=new X,ge=0,U=0,_e=0,ve=0;addEventListener(`pointermove`,e=>{_e=(e.clientX/innerWidth-.5)*2,ve=-(e.clientY/innerHeight-.5)*2},{passive:!0});function G(e){I.uP.value=e,C(e,F.position);let n=g.getPointAt(Math.min(1,e*_+.05));he.set(n.x,v(Math.min(1,e+.045)),n.z),he.y+=5*s(e,.15,.19)*(1-s(e,.225,.25)),he.y-=1.1*(1-s(e,.04,.12))*(1-s(e,.15,.17)),F.position.x+=ge*.5,F.position.y+=U*.35,F.up.set(0,1,0),F.lookAt(he),F.rotateZ(+!t*(Math.sin(e*13)*.05+.1*me(e,.75,.07))),F.fov=58+18*me(e,.75,.08)+(F.aspect<1?26*(1-F.aspect):0),F.updateProjectionMatrix(),F.updateMatrixWorld();let r=Math.tan(Kt.degToRad(F.fov/2));I.uPx.value=se/(2*r);let i=z.uniforms;i.uTanH.value=r,i.uCamPos.value.copy(F.position);let a=F.matrixWorld.elements;i.uCamR.value.set(a[0],a[1],a[2]),i.uCamU.value.set(a[4],a[5],a[6]),i.uCamF.value.set(-a[8],-a[9],-a[10]),i.uRippleR.value=s(e,.225,.31)*40,i.uRippleA.value=s(e,.225,.235)*(1-s(e,.25,.33)),i.uGlow.value=+me(e,.585,.09),i.uNeb.value=.6*me(e,.75,.085),i.uPaper.value=s(e,.826,.842);let o=Math.max(...[1,2,3,4,5].map(t=>me(e,t/6,.03)));i.uWipe.value=t?o*.8:o;let c=s(e,.865,.955);I.uWrite.value=c;let l=Kt.clamp(c*1.1,0,1),u=k.tipAt(l);I.uTip.value.set(u[0],u[1]),I.uTipOn.value=+(l>.005&&l<.999);let d=i.uPaper.value>.5;document.body.classList.toggle(`paper`,d),pe(e)}var be=performance.now(),xe=0,Ce=0,K=0,we=!0,Te=u;document.addEventListener(`visibilitychange`,()=>{we=!document.hidden,be=performance.now()});function q(n){let r=n??performance.now(),i=Math.min(.1,(r-be)/1e3);if(be=r,!we)return;ce&&ce.raf(r);let a=1-Math.exp(-i*(t?30:5.5));if(ue+=(le.p-ue)*a,Math.abs(le.p-ue)<1e-5&&(ue=le.p),window.__forceP!==void 0&&(ue=window.__forceP),ge+=(_e-ge)*.04,U+=(ve-U)*.04,I.uT.value+=i*(t?.15:1),G(ue),l.setRenderTarget(R),l.setClearColor(0,0),l.clear(),l.render(L,F),l.setRenderTarget(null),l.render(V,oe),!e.has(`fixed`)&&xe++>40&&(Ce+=i,xe%90==0)){let e=Ce/50;Ce=0,xe=41,e>.034&&K<3&&(K++,Te=Math.floor(Te*.72),A.setDrawRange(0,Te),K>=2&&(f=Math.max(.35,f-.1),d=Math.max(1,d-.25),H()))}}window.__ink={camera:F,uniforms:I,cmat:z,curve:g,glyph:k,pathAt:C};async function De(){o(75),await new Promise(e=>requestAnimationFrame(e)),G(0),q(performance.now()),o(100),await new Promise(e=>setTimeout(e,t?200:1300)),im.to(i,{opacity:0,duration:t?.01:.8,onComplete:()=>i.remove()}),im.ticker.add(()=>q()),im.ticker.lagSmoothing(0),window.__inkReady=!0}De(),r.addEventListener(`webglcontextlost`,e=>{e.preventDefault()})}))();
+}`}));function i1(){let e=0;return{strokes:o1.map(t=>{let n=[],r=0;for(let e=0;e<t.length-1;e++){let[i,a]=t[e],[o,s]=t[e+1],c=Math.hypot(o-i,s-a);n.push({x0:i,y0:a,x1:o,y1:s,l:c,start:r}),r+=c}let i={pts:t,segs:n,len:r,start:e};return e+=r,i}),total:e}}function a1(){let{strokes:e,total:t}=i1(),n=1e9,r=1e9,i=-1e9,a=-1e9;o1.forEach(e=>e.forEach(([e,t])=>{n=Math.min(n,e),i=Math.max(i,e),r=Math.min(r,t),a=Math.max(a,t)}));let o=(e,t)=>[(e-n)/(i-n),(t-r)/(a-r)],s=document.createElement(`canvas`);s.width=s.height=200;let c=s.getContext(`2d`,{willReadFrequently:!0}),l=e=>(c.clearRect(0,0,200,200),c.fillStyle=`#000`,c.textAlign=`center`,c.textBaseline=`middle`,c.font=`900 170px "Noto Serif TC","Source Han Serif TC","Songti TC","PMingLiU","Noto Serif CJK TC",serif`,c.fillText(e,100,106),c.getImageData(0,0,200,200)),u=e=>{let t=0;for(let n=3;n<e.data.length;n+=4)t+=e.data[n];return t},d=l(`墨`),f=l(`􏿽`),p=u(d)>2e4&&Math.abs(u(d)-u(f))>5e3,m=d;p||(c.clearRect(0,0,200,200),c.strokeStyle=`#000`,c.lineCap=`round`,c.lineJoin=`round`,c.lineWidth=14,o1.forEach(e=>{c.beginPath(),e.forEach(([e,t],n)=>{let r=20+e*1.6,i=20+t*1.6;n?c.lineTo(r,i):c.moveTo(r,i)}),c.stroke()}),m=c.getImageData(0,0,200,200));let h=[],g=200,_=200,v=0,y=0;for(let e=0;e<200;e+=1)for(let t=0;t<200;t+=1)m.data[(e*200+t)*4+3]>110&&(h.push([t,e]),g=Math.min(g,t),v=Math.max(v,t),_=Math.min(_,e),y=Math.max(y,e));let b=Math.max(v-g,y-_)||1,x=h.map(([o,s])=>{let c=(o-g)/(v-g||1),l=(s-_)/(y-_||1),u=n+c*(i-n),d=r+l*(a-r),f=1e9,p=0;for(let n of e)for(let e of n.segs){let r=e.x1-e.x0,i=e.y1-e.y0,a=((u-e.x0)*r+(d-e.y0)*i)/(e.l*e.l);a=Math.max(0,Math.min(1,a));let o=Math.hypot(u-(e.x0+r*a),d-(e.y0+i*a));o<f&&(f=o,p=(n.start+e.start+a*e.l)/t)}let m=(v-g)/b,h=(y-_)/b;return[.5+(c-.5)*m,.5+(l-.5)*h,p]});function S(n){let r=Math.max(0,Math.min(1,n))*t;for(let t of e)if(r<=t.start+t.len+1e-6){let e=r-t.start;for(let n of t.segs)if(e<=n.start+n.l+1e-6){let t=(e-n.start)/n.l,[r,i]=o(n.x0+(n.x1-n.x0)*t,n.y0+(n.y1-n.y0)*t),a=(v-g)/b,s=(y-_)/b;return[.5+(r-.5)*a,.5+(i-.5)*s]}}return[.5,.5]}return{targets:x,tipAt:S,useFont:p}}var o1,s1=e((()=>{o1=[[[30,6],[30,46]],[[30,6],[72,6],[72,46]],[[30,20],[72,20]],[[30,33],[72,33]],[[51,6],[51,56]],[[24,46],[78,46]],[[18,58],[12,72]],[[38,60],[36,74]],[[58,60],[62,74]],[[80,58],[88,72]],[[36,76],[66,76]],[[51,76],[51,94]],[[22,94],[80,94]]]}));t((()=>{qc(),am(),P_(),Q_(),r1(),s1(),im.registerPlugin(w_);var e=new URLSearchParams(location.search),t=matchMedia(`(prefers-reduced-motion: reduce)`).matches,n=matchMedia(`(pointer: coarse)`).matches||Math.min(innerWidth,innerHeight)<700,r=document.getElementById(`gl`),i=document.getElementById(`loader`),a=document.getElementById(`lpct`),o=e=>{a.textContent=String(Math.round(e))},s=Kt.smoothstep;[`gesturestart`,`gesturechange`,`gestureend`].forEach(e=>document.addEventListener(e,e=>e.preventDefault())),document.addEventListener(`touchmove`,e=>{e.touches&&e.touches.length>1&&e.preventDefault()},{passive:!1});function c(){document.getElementById(`nogl`).hidden=!1,i.remove()}var l;try{l=new Kc({canvas:r,antialias:!1,alpha:!1,powerPreference:`high-performance`})}catch(e){throw c(),e}if(!l.capabilities.isWebGL2)throw c(),Error(`no webgl2`);o(10);var u=n?26e3:8e4,d=n?1.5:1.75,f=n?.5:.6,p=l.getContext(),m=p.getParameter(p.ALIASED_POINT_SIZE_RANGE),h=Math.max(16,Math.min(m[1],n?160:260)),g=new Ri([[0,14],[-1.2,0],[.5,-24],[0,-45],[0,-62],[3.5,-78],[-3.5,-92],[0,-104],[0,-130],[0,-150],[4,-165],[-2,-182],[0,-198],[0,-215],[0,-235]].map(([e,t])=>new X(e,0,t)),!1,`centripetal`),_=.95;function v(e){let t=1+.05*Math.sin(e*30);return t+=-4.6*s(e,.225,.27)-21.4*s(e,.27,.335),t+=2.2*Math.sin(e*55)*s(e,.34,.37)*(1-s(e,.5,.52)),t+=1.2*Math.sin(e*40)*s(e,.67,.7)*(1-s(e,.82,.84)),t}var y=512,b=new Float32Array(y*4),x=[];for(let e=0;e<y;e++){let t=e/511,n=g.getPointAt(Math.min(1,t*_)),r=new X(n.x,v(t),n.z);x.push(r),b.set([r.x,r.y,r.z,1],e*4)}var S=new mi(b,y,1,Ne,J);S.minFilter=S.magFilter=W,S.needsUpdate=!0;function C(e,t=new X){let n=Kt.clamp(e,0,1)*511,r=Math.floor(n),i=x[r],a=x[Math.min(511,r+1)];return t.lerpVectors(i,a,n-r)}var w=[1,2,3,4,5].map(e=>C(e/6)),T=[1,2,3,4,5].map(e=>C(e/6+.004).sub(C(e/6-.004)).normalize()),E=g.getPointAt(1),D=new X(E.x,v(1)+2.3,E.z),O=C(.25).clone();O.y=0;var k=a1();o(25);var A=new Ur,j=new Float32Array(u*4),M=new Float32Array(u*4),N=new Float32Array(u*4),P=new Float32Array(u),ee=[.06,.1,.02,.16,.12,.2,.09,.05,.03,.04,.04,.05,.04],te=[];{let e=0;ee.forEach(t=>{e+=t,te.push(e)})}for(let e=0;e<u;e++){for(let t=0;t<4;t++)j[e*4+t]=Math.random(),M[e*4+t]=Math.random();let t=Math.random(),n=0;for(;n<12&&t>te[n];)n++;if(P[e]=n,n===6||n===12){let t=k.targets[Math.random()*k.targets.length|0];N.set([t[0],t[1],t[2],1],e*4)}}A.setAttribute(`position`,new Or(new Float32Array(u*3),3)),A.setAttribute(`aSeed`,new Or(j,4)),A.setAttribute(`aSeed2`,new Or(M,4)),A.setAttribute(`aTgt`,new Or(N,4)),A.setAttribute(`aGroup`,new Or(P,1)),o(40);var F=new ga(58,1,.1,400),I={uT:{value:0},uP:{value:0},uPx:{value:800},uMaxPt:{value:h},uSizeK:{value:n?1.9:1.5},uGoldK:{value:n?1.5:1},uWrite:{value:0},uGlyphS:{value:10},uTipOn:{value:0},uTip:{value:new qt(.5,.5)},uGlyphC:{value:D},uImpact:{value:O},uG:{value:w},uGT:{value:T},uPath:{value:S},uWeight:{value:.1}},ne=new Ui({vertexShader:$_,fragmentShader:e1,uniforms:I,transparent:!0,depthTest:!1,depthWrite:!1,blending:5,blendEquation:100,blendSrc:201,blendDst:201,blendSrcAlpha:201,blendDstAlpha:201}),re=new Ei(A,ne);re.frustumCulled=!1;var L=new Xn;L.add(re);var ie=l.extensions.has(`EXT_color_buffer_float`)||l.extensions.has(`EXT_color_buffer_half_float`),R=new dn(4,4,{type:ie?Ee:Se,format:Ne,minFilter:ye,magFilter:ye,depthBuffer:!1,generateMipmaps:!1});ie||(I.uWeight.value*=.5);var ae=new Ur;ae.setAttribute(`position`,new Or(new Float32Array([-1,-1,0,3,-1,0,-1,3,0]),3)),ae.setAttribute(`uv`,new Or(new Float32Array([0,0,2,0,0,2]),2));var z=new Ui({vertexShader:t1,fragmentShader:n1,depthTest:!1,depthWrite:!1,uniforms:{tField:{value:R.texture},uTexel:{value:new qt(1,1)},uT:I.uT,uAspect:{value:1},uPaper:{value:0},uGlow:{value:0},uNeb:{value:0},uWipe:{value:0},uTanH:{value:.55},uRippleR:{value:0},uRippleA:{value:0},uImpact:{value:new qt(O.x,O.z)},uCamPos:{value:new X},uCamR:{value:new X(1,0,0)},uCamU:{value:new X(0,1,0)},uCamF:{value:new X(0,0,-1)}}}),B=new pi(ae,z);B.frustumCulled=!1;var V=new Xn;V.add(B);var oe=new _a(-1,1,1,-1,0,1);o(55);var se=100;function H(){let e=innerWidth,t=innerHeight,n=Math.min(devicePixelRatio||1,d);l.setPixelRatio(n),l.setSize(e,t,!1);let r=e/t;F.aspect=r;let i=Math.max(2,Math.round(e*n*f));se=Math.max(2,Math.round(t*n*f)),R.setSize(i,se),z.uniforms.uTexel.value.set(1/i,1/se),z.uniforms.uAspect.value=r,I.uGlyphS.value=8.6*Kt.clamp(r/1.2,.55,1)}addEventListener(`resize`,H),H();var ce=null;t||(ce=new Z_({lerp:.085,smoothWheel:!0,syncTouch:!1}),ce.on(`scroll`,w_.update));var le={p:0};w_.create({trigger:`#scroller`,start:`top top`,end:`bottom bottom`,onUpdate:e=>{le.p=e.progress}}),w_.refresh();var ue=0;document.getElementById(`toTop`)?.addEventListener(`click`,()=>{ce?ce.scrollTo(0,{duration:3.2}):window.scrollTo(0,0)});var de=[...document.querySelectorAll(`.panel`)].map(e=>({el:e,a:+e.dataset.a,b:+e.dataset.b,c:+e.dataset.c,d:+e.dataset.d})),fe=document.getElementById(`meter`);function pe(e){for(let t of de){let n=s(e,t.a,t.b)*(1-s(e,t.c,t.d));t.el.style.opacity=n.toFixed(3),t.el.style.transform=`translateY(${((1-n)*18).toFixed(1)}px)`,t.el.style.visibility=n<.01?`hidden`:`visible`,t.el.style.pointerEvents=n>.6?`auto`:`none`}fe.style.top=`${e*(fe.parentElement.clientHeight-4)}px`}var me=(e,t,n)=>1-s(Math.abs(e-t)/n,.3,1);new X,new X;var he=new X,ge=0,U=0,_e=0,ve=0;addEventListener(`pointermove`,e=>{_e=(e.clientX/innerWidth-.5)*2,ve=-(e.clientY/innerHeight-.5)*2},{passive:!0});function G(e){I.uP.value=e,C(e,F.position);let n=g.getPointAt(Math.min(1,e*_+.05));he.set(n.x,v(Math.min(1,e+.045)),n.z),he.y+=5*s(e,.15,.19)*(1-s(e,.225,.25)),he.y-=2*(1-s(e,.04,.12))*(1-s(e,.15,.17)),F.position.x+=ge*.5,F.position.y+=U*.35,F.up.set(0,1,0),F.lookAt(he),F.rotateZ(+!t*(Math.sin(e*13)*.05+.1*me(e,.75,.07))),F.fov=58+18*me(e,.75,.08)+(F.aspect<1?26*(1-F.aspect):0),F.updateProjectionMatrix(),F.updateMatrixWorld();let r=Math.tan(Kt.degToRad(F.fov/2));I.uPx.value=se/(2*r);let i=z.uniforms;i.uTanH.value=r,i.uCamPos.value.copy(F.position);let a=F.matrixWorld.elements;i.uCamR.value.set(a[0],a[1],a[2]),i.uCamU.value.set(a[4],a[5],a[6]),i.uCamF.value.set(-a[8],-a[9],-a[10]),i.uRippleR.value=s(e,.225,.31)*40,i.uRippleA.value=s(e,.225,.235)*(1-s(e,.25,.33)),i.uGlow.value=+me(e,.585,.09),i.uNeb.value=me(e,.75,.085),i.uPaper.value=s(e,.826,.842);let o=Math.max(...[1,2,3,4,5].map(t=>me(e,t/6,.03)));i.uWipe.value=t?o*.8:o;let c=s(e,.865,.955);I.uWrite.value=c;let l=Kt.clamp(c*1.1,0,1),u=k.tipAt(l);I.uTip.value.set(u[0],u[1]),I.uTipOn.value=+(l>.005&&l<.999);let d=i.uPaper.value>.5;document.body.classList.toggle(`paper`,d),pe(e)}var be=performance.now(),xe=0,Ce=0,K=0,we=!0,Te=u;document.addEventListener(`visibilitychange`,()=>{we=!document.hidden,be=performance.now()});function q(n){let r=n??performance.now(),i=Math.min(.1,(r-be)/1e3);if(be=r,!we)return;ce&&ce.raf(r);let a=1-Math.exp(-i*(t?30:5.5));if(ue+=(le.p-ue)*a,Math.abs(le.p-ue)<1e-5&&(ue=le.p),window.__forceP!==void 0&&(ue=window.__forceP),ge+=(_e-ge)*.04,U+=(ve-U)*.04,I.uT.value+=i*(t?.15:1),G(ue),l.setRenderTarget(R),l.setClearColor(0,0),l.clear(),l.render(L,F),l.setRenderTarget(null),l.render(V,oe),!e.has(`fixed`)&&xe++>40&&(Ce+=i,xe%90==0)){let e=Ce/50;Ce=0,xe=41,e>.034&&K<3&&(K++,Te=Math.floor(Te*.72),A.setDrawRange(0,Te),K>=2&&(f=Math.max(.35,f-.1),d=Math.max(1,d-.25),H()))}}window.__ink={camera:F,uniforms:I,cmat:z,curve:g,glyph:k,pathAt:C};async function De(){o(75),await new Promise(e=>requestAnimationFrame(e)),G(0),q(performance.now()),o(100),await new Promise(e=>setTimeout(e,t?200:1300)),im.to(i,{opacity:0,duration:t?.01:.8,onComplete:()=>i.remove()}),im.ticker.add(()=>q()),im.ticker.lagSmoothing(0),window.__inkReady=!0}De(),r.addEventListener(`webglcontextlost`,e=>{e.preventDefault()})}))();
